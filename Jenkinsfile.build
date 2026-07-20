@@ -1,0 +1,266 @@
+/* groovylint-disable LineLength, NestedBlockDepth */
+@Library('shatteredsilicon') _
+
+pipeline {
+  agent {
+    label "${params.ARCH == 'aarch64' ? 'rpm-aarch64' : 'rpm-x86_64'}"
+  }
+
+  parameters {
+    string(name: 'UPSTREAM_TAG', description: 'Upstream mbuffer version, e.g. 20260511')
+    choice(name: 'EPEL', choices: ['10', '9', '8', '7'], description: 'EPEL release version')
+    choice(name: 'ARCH', choices: ['x86_64', 'aarch64'], description: 'Target architecture')
+    string(name: 'THREAD_TS', defaultValue: '', description: 'Slack parent thread timestamp for watcher-triggered notifications')
+  }
+
+  environment {
+    RPM_PACKAGE_SIGNER_HOST_CREDENTIALS_ID = 'rpm-package-signer-host'
+    RPM_PACKAGE_SIGNER_INBOX_CREDENTIALS_ID = 'rpm-package-signer-inbox-target'
+    RPM_PACKAGE_SIGNER_PATH_CREDENTIALS_ID = 'rpm-package-signer-path'
+    RPM_PACKAGE_SIGNER_CONFIG_CREDENTIALS_ID = 'rpm-package-signer-tools-prod-config'
+    SLACK_WEBHOOK_CREDENTIALS_ID = 'slack-webhook-url'
+    SLACK_BOT_TOKEN_CREDENTIALS_ID = 'slack-bot-token'
+    SLACK_CHANNEL_ID_CREDENTIALS_ID = 'slack-channel-id'
+  }
+
+  options {
+    buildDiscarder(logRotator(
+      numToKeepStr: '10',
+      artifactNumToKeepStr: '10'
+    ))
+    disableConcurrentBuilds()
+    timestamps()
+  }
+
+  stages {
+    stage('Initialize') {
+      steps {
+        script {
+          ci.validateRequiredParameters(
+            [UPSTREAM_TAG: params.UPSTREAM_TAG],
+            ['UPSTREAM_TAG']
+          )
+
+          String releaseTag = params.UPSTREAM_TAG.trim()
+            .replaceFirst(/^v/, '')
+            .replaceFirst(/^mbuffer-/, '')
+          if (!releaseTag) {
+            error('UPSTREAM_TAG resolved to an empty mbuffer version')
+          }
+
+          String releasever = ci.validateChoice(
+            name: 'EPEL',
+            value: params.EPEL,
+            allowed: ['7', '8', '9', '10']
+          )
+          String basearch = ci.validateChoice(
+            name: 'ARCH',
+            value: params.ARCH,
+            allowed: ['x86_64', 'aarch64']
+          )
+          String mockTarget = releasever == '7'
+            ? "oraclelinux-7-${basearch}"
+            : "alma+epel-${releasever}-${basearch}"
+
+          org.shatteredsilicon.jenkins.model.BuildTarget target = rpm.resolveTarget(
+            release: releasever,
+            arch: basearch,
+            supportedReleases: ['7', '8', '9', '10'],
+            supportedArches: ['x86_64', 'aarch64'],
+            mockTarget: mockTarget
+          )
+
+          Map<String, String> externalConfiguration = [
+            RPM_PACKAGE_SIGNER_HOST_CREDENTIALS_ID: env.RPM_PACKAGE_SIGNER_HOST_CREDENTIALS_ID,
+            RPM_PACKAGE_SIGNER_INBOX_CREDENTIALS_ID: env.RPM_PACKAGE_SIGNER_INBOX_CREDENTIALS_ID,
+            RPM_PACKAGE_SIGNER_PATH_CREDENTIALS_ID: env.RPM_PACKAGE_SIGNER_PATH_CREDENTIALS_ID,
+            RPM_PACKAGE_SIGNER_CONFIG_CREDENTIALS_ID: env.RPM_PACKAGE_SIGNER_CONFIG_CREDENTIALS_ID,
+            SLACK_WEBHOOK_CREDENTIALS_ID: env.SLACK_WEBHOOK_CREDENTIALS_ID,
+            SLACK_BOT_TOKEN_CREDENTIALS_ID: env.SLACK_BOT_TOKEN_CREDENTIALS_ID,
+            SLACK_CHANNEL_ID_CREDENTIALS_ID: env.SLACK_CHANNEL_ID_CREDENTIALS_ID
+          ]
+          ci.validateRequiredParameters(externalConfiguration, externalConfiguration.keySet())
+
+          env.RELEASE_TAG = releaseTag
+          env.RELEASEVER = target.release
+          env.BASEARCH = target.arch
+          env.MOCK_TARGET_NAME = target.mockTarget
+        }
+        echo "Using upstream mbuffer version: ${env.RELEASE_TAG}"
+        echo "Using EPEL release: ${env.RELEASEVER}"
+        echo "Using architecture: ${env.BASEARCH}"
+        echo "Using Mock target: ${env.MOCK_TARGET_NAME}"
+      }
+    }
+
+    stage('Validate build node') {
+      steps {
+        script {
+          ci.validateBuildNode(
+            expectedArchitecture: env.BASEARCH,
+            requiredCommands: ['mock', 'rpmbuild', 'python3'],
+            mockTarget: env.MOCK_TARGET_NAME
+          )
+        }
+      }
+    }
+
+    stage('Prepare workspace') {
+      steps {
+        script {
+          ci.prepareWorkspace(
+            clean: ['work', 'artifacts'],
+            create: ['work', 'artifacts']
+          )
+        }
+        sh(
+          script: '''
+            set -euo pipefail
+            cp -a rpmbuild work/rpmbuild
+          '''
+        )
+      }
+    }
+
+    stage('Build source RPM') {
+      steps {
+        sh(
+          script: '''
+            set -euo pipefail
+            cd work/rpmbuild/SOURCES
+            chmod +x prep-mbuffer.sh
+            ./prep-mbuffer.sh "$RELEASE_TAG"
+          '''
+        )
+
+        script {
+          rpm.updateSpec(
+            specFile: 'work/rpmbuild/SPECS/mbuffer.spec',
+            version: env.RELEASE_TAG,
+            versionMacro: 'upstream_version',
+            preserveVersionField: true
+          )
+        }
+
+        sh(
+          script: '''
+            set -euo pipefail
+            mkdir -p work/rpmbuild/BUILD work/rpmbuild/BUILDROOT work/rpmbuild/RPMS work/rpmbuild/SRPMS
+
+            rpmbuild -bs \
+              --define "_topdir $WORKSPACE/work/rpmbuild" \
+              --define "upstream_version $RELEASE_TAG" \
+              --define "dist .el$RELEASEVER" \
+              work/rpmbuild/SPECS/mbuffer.spec
+
+            test -f "work/rpmbuild/SRPMS/mbuffer-$RELEASE_TAG-1.el$RELEASEVER.src.rpm"
+          '''
+        )
+      }
+    }
+
+    stage('Build RPM with Mock') {
+      steps {
+        script {
+          rpm.mockBuild(
+            mockTarget: env.MOCK_TARGET_NAME,
+            sourceRpm: "work/rpmbuild/SRPMS/mbuffer-${env.RELEASE_TAG}-1.el${env.RELEASEVER}.src.rpm",
+            artifactDirectory: 'artifacts',
+            artifactPatterns: [
+              "mbuffer-${env.RELEASE_TAG}-*.rpm",
+              '*.log',
+              '*.cfg',
+              '*.state'
+            ],
+            requiredArtifactPatterns: [
+              "mbuffer-${env.RELEASE_TAG}-1.el${env.RELEASEVER}.${env.BASEARCH}.rpm"
+            ]
+          )
+        }
+      }
+    }
+
+    stage('Publish RPMs') {
+      steps {
+        script {
+          rpm.publishViaSigner(
+            artifactsDirectory: 'artifacts',
+            hostCredentialsId: env.RPM_PACKAGE_SIGNER_HOST_CREDENTIALS_ID,
+            inboxCredentialsId: env.RPM_PACKAGE_SIGNER_INBOX_CREDENTIALS_ID,
+            signerPathCredentialsId: env.RPM_PACKAGE_SIGNER_PATH_CREDENTIALS_ID,
+            signerConfigCredentialsId: env.RPM_PACKAGE_SIGNER_CONFIG_CREDENTIALS_ID
+          )
+        }
+      }
+    }
+  }
+
+  post {
+    success {
+      script {
+        ci.archiveDiagnostics(
+          directory: 'artifacts',
+          include: ['**/*'],
+          exclude: ['**/*.rpm'],
+          allowEmpty: true,
+          fingerprint: true
+        )
+
+        slackNotify(
+          status: 'success',
+          message: "Built, signed, and published mbuffer ${env.RELEASE_TAG} for EPEL ${env.RELEASEVER} / ${env.BASEARCH} using Mock target ${env.MOCK_TARGET_NAME}. Check Jenkins build: ${env.BUILD_URL}",
+          pipelineName: 'mbuffer RPM pipeline',
+          threadTs: params.THREAD_TS,
+          webhookCredentialsId: env.SLACK_WEBHOOK_CREDENTIALS_ID,
+          botTokenCredentialsId: env.SLACK_BOT_TOKEN_CREDENTIALS_ID,
+          channelIdCredentialsId: env.SLACK_CHANNEL_ID_CREDENTIALS_ID,
+          returnStdout: false
+        )
+      }
+    }
+
+    failure {
+      script {
+        ci.archiveDiagnostics(
+          directory: 'artifacts',
+          include: ['**/*'],
+          exclude: ['**/*.rpm'],
+          allowEmpty: true,
+          fingerprint: true
+        )
+
+        String releaseTag = (env.RELEASE_TAG ?: params.UPSTREAM_TAG ?: 'unknown').trim()
+        String releasever = (env.RELEASEVER ?: params.EPEL ?: 'unknown').trim()
+        String basearch = (env.BASEARCH ?: params.ARCH ?: 'unknown').trim()
+        String mockTarget = (env.MOCK_TARGET_NAME ?: 'unknown').trim()
+
+        Map<String, String> slackCredentialIds = [
+          webhookCredentialsId: (env.SLACK_WEBHOOK_CREDENTIALS_ID ?: '').trim(),
+          botTokenCredentialsId: (env.SLACK_BOT_TOKEN_CREDENTIALS_ID ?: '').trim(),
+          channelIdCredentialsId: (env.SLACK_CHANNEL_ID_CREDENTIALS_ID ?: '').trim()
+        ]
+
+        if (slackCredentialIds.values().every { String value -> value }) {
+          slackNotify(
+            status: 'failure',
+            message: "Build failed for mbuffer ${releaseTag} for EPEL ${releasever} / ${basearch} using Mock target ${mockTarget}. Check Jenkins build: ${env.BUILD_URL}",
+            pipelineName: 'mbuffer RPM pipeline',
+            threadTs: params.THREAD_TS,
+            webhookCredentialsId: slackCredentialIds.webhookCredentialsId,
+            botTokenCredentialsId: slackCredentialIds.botTokenCredentialsId,
+            channelIdCredentialsId: slackCredentialIds.channelIdCredentialsId,
+            returnStdout: false
+          )
+        } else {
+          echo 'Slack failure notification skipped because credential IDs are not configured.'
+        }
+      }
+    }
+
+    cleanup {
+      script {
+        ci.cleanup(directories: ['work', 'artifacts'])
+      }
+    }
+  }
+}
