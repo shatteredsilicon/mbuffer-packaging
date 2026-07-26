@@ -1,0 +1,130 @@
+/* groovylint-disable LineLength */
+@Library('shatteredsilicon') _
+
+pipeline {
+  agent {
+    label 'rpm-x86_64'
+  }
+
+  parameters {
+    choice(name: 'EPEL', choices: ['10', '9', '8', '7'], description: 'EPEL release version')
+    choice(name: 'ARCH', choices: ['x86_64', 'aarch64'], description: 'Repository architecture used to decide whether a rebuild is required')
+  }
+
+  triggers {
+    cron('H H * * *')
+  }
+
+  environment {
+    MBUFFER_BUILD_JOB = 'mbuffer/build-mbuffer-rpm'
+    RPM_PACKAGE_SERVER_HOST_CREDENTIALS_ID = 'rpm-package-zero-server-host'
+    RPM_PACKAGE_SERVER_ROOT_CREDENTIALS_ID = 'rpm-package-zero-server-target'
+    SLACK_WEBHOOK_CREDENTIALS_ID = 'slack-webhook-url'
+    SLACK_BOT_TOKEN_CREDENTIALS_ID = 'slack-bot-token'
+    SLACK_CHANNEL_ID_CREDENTIALS_ID = 'slack-channel-id'
+  }
+
+  options {
+    buildDiscarder(logRotator(
+      numToKeepStr: '5',
+      artifactNumToKeepStr: '5'
+    ))
+    disableConcurrentBuilds()
+    skipDefaultCheckout(true)
+    timestamps()
+  }
+
+  stages {
+    stage('Check latest release') {
+      steps {
+        script {
+          String releasever = ci.validateChoice(
+            name: 'EPEL',
+            value: params.EPEL,
+            allowed: ['7', '8', '9', '10']
+          )
+          String basearch = ci.validateChoice(
+            name: 'ARCH',
+            value: params.ARCH,
+            allowed: ['x86_64', 'aarch64']
+          )
+
+          Map<String, String> externalConfiguration = [
+            MBUFFER_BUILD_JOB: env.MBUFFER_BUILD_JOB,
+            RPM_PACKAGE_SERVER_HOST_CREDENTIALS_ID: env.RPM_PACKAGE_SERVER_HOST_CREDENTIALS_ID,
+            RPM_PACKAGE_SERVER_ROOT_CREDENTIALS_ID: env.RPM_PACKAGE_SERVER_ROOT_CREDENTIALS_ID,
+            SLACK_WEBHOOK_CREDENTIALS_ID: env.SLACK_WEBHOOK_CREDENTIALS_ID,
+            SLACK_BOT_TOKEN_CREDENTIALS_ID: env.SLACK_BOT_TOKEN_CREDENTIALS_ID,
+            SLACK_CHANNEL_ID_CREDENTIALS_ID: env.SLACK_CHANNEL_ID_CREDENTIALS_ID
+          ]
+          ci.validateRequiredParameters(externalConfiguration, externalConfiguration.keySet())
+
+          org.shatteredsilicon.jenkins.model.RpmWatcherResult result = rpmWatcher(
+            pipelineName: 'mbuffer RPM pipeline',
+            architecture: basearch,
+            name: 'mbuffer',
+            release: [
+              provider: 'mbuffer'
+            ],
+            repository: [
+              hostCredentialsId: externalConfiguration.RPM_PACKAGE_SERVER_HOST_CREDENTIALS_ID,
+              rootCredentialsId: externalConfiguration.RPM_PACKAGE_SERVER_ROOT_CREDENTIALS_ID,
+              remoteDirectory: "${releasever}/RPMS/${basearch}",
+              packageName: 'mbuffer',
+              architecture: basearch
+            ],
+            builds: [
+              [
+                job: externalConfiguration.MBUFFER_BUILD_JOB,
+                versionParameter: 'UPSTREAM_TAG',
+                threadParameter: 'THREAD_TS',
+                parameters: [EPEL: releasever, ARCH: 'x86_64'],
+                wait: false
+              ],
+              [
+                job: externalConfiguration.MBUFFER_BUILD_JOB,
+                versionParameter: 'UPSTREAM_TAG',
+                threadParameter: 'THREAD_TS',
+                parameters: [EPEL: releasever, ARCH: 'aarch64'],
+                wait: false
+              ]
+            ],
+            notification: [
+              webhookCredentialsId: externalConfiguration.SLACK_WEBHOOK_CREDENTIALS_ID,
+              botTokenCredentialsId: externalConfiguration.SLACK_BOT_TOKEN_CREDENTIALS_ID,
+              channelIdCredentialsId: externalConfiguration.SLACK_CHANNEL_ID_CREDENTIALS_ID
+            ]
+          )
+
+          echo "mbuffer watcher result: rebuilds=${result.rebuilds.size()}, current=${result.current.size()}, skipped=${result.skipped.size()}, triggered=${result.triggeredBuilds.size()}"
+        }
+      }
+    }
+  }
+
+  post {
+    failure {
+      script {
+        Map<String, String> slackCredentialIds = [
+          webhookCredentialsId: (env.SLACK_WEBHOOK_CREDENTIALS_ID ?: '').trim(),
+          botTokenCredentialsId: (env.SLACK_BOT_TOKEN_CREDENTIALS_ID ?: '').trim(),
+          channelIdCredentialsId: (env.SLACK_CHANNEL_ID_CREDENTIALS_ID ?: '').trim()
+        ]
+
+        if (slackCredentialIds.values().every { String value -> value }) {
+          slackNotify(
+            status: 'error',
+            message: "mbuffer watcher failed for EPEL ${params.EPEL} / ${params.ARCH}. Check Jenkins build: ${env.BUILD_URL}",
+            pipelineName: 'mbuffer RPM pipeline',
+            webhookCredentialsId: slackCredentialIds.webhookCredentialsId,
+            botTokenCredentialsId: slackCredentialIds.botTokenCredentialsId,
+            channelIdCredentialsId: slackCredentialIds.channelIdCredentialsId,
+            returnStdout: false
+          )
+        } else {
+          echo 'Slack failure notification skipped because credential IDs are not configured.'
+        }
+      }
+    }
+  }
+}
